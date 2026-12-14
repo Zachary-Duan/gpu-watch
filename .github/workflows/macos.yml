@@ -1,0 +1,26 @@
+name: Build GPU Watch
+on: [push, workflow_dispatch]
+
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Run offline tests
+        run: ./test.sh
+      - name: Build universal macOS app
+        run: ./build.sh
+      - name: Upload GPU Watch
+        uses: actions/upload-artifact@v6
+        with:
+          name: GPU-Watch-macOS-${{ github.run_number }}
+          path: .build/GPU-Watch-macOS.zip
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30
