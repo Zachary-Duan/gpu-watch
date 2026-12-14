@@ -28,14 +28,61 @@ func authenticate(_ host: String) -> Never {
 }
 
 final class Panel: NSPanel {
+    let model = Monitor()
+    let number: Int
     override var canBecomeKey: Bool { true }
     override func cancelOperation(_ sender: Any?) { orderOut(nil) }
+
+    init(number: Int) {
+        self.number = number
+        super.init(contentRect: NSRect(x: 0, y: 0, width: 390, height: model.height),
+                   styleMask: [.borderless], backing: .buffered, defer: false)
+        isOpaque = false
+        backgroundColor = .clear
+        hasShadow = true
+        hidesOnDeactivate = false
+        isMovable = true
+        isReleasedWhenClosed = false
+        collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
+    }
+
+    // Handle the title region before the SwiftUI hosting view consumes the click.
+    override func sendEvent(_ event: NSEvent) {
+        let point = event.locationInWindow
+        if event.type == .leftMouseDown, point.y >= frame.height - 55, point.x < Dashboard.dragWidth {
+            makeKeyAndOrderFront(nil)
+            performDrag(with: event)
+            return
+        }
+        super.sendEvent(event)
+    }
+
+    func sync() {
+        title = "GPU Watch · " + (model.phase == .picker ? "选择主机 #\(number)" : model.target?.label ?? "SSH")
+        level = model.pinned ? .floating : .normal
+        if frame.height != model.height {
+            var rect = frame
+            rect.origin.y = rect.maxY - model.height
+            rect.size.height = model.height
+            if let bounds = screen?.visibleFrame {
+                rect.origin.y = max(bounds.minY, min(rect.minY, bounds.maxY - rect.height))
+            }
+            setFrame(rect, display: true)
+            invalidateShadow()
+        }
+    }
+
+    @objc func reveal() {
+        NSApp.activate(ignoringOtherApps: true)
+        makeKeyAndOrderFront(nil)
+    }
+    @objc func disconnect() { model.disconnect() }
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
-    let model = Monitor()
+    var panels: [Panel] = []
+    var nextNumber = 1
     var item: NSStatusItem!
-    var panel: Panel!
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -47,19 +94,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             button.action = #selector(toggle)
             button.sendAction(on: [.leftMouseUp, .rightMouseUp])
         }
-        panel = Panel(contentRect: NSRect(x: 0, y: 0, width: 390, height: model.height),
-                      styleMask: [.borderless], backing: .buffered, defer: false)
-        panel.title = "GPU Watch"
-        panel.isOpaque = false
-        panel.backgroundColor = .clear
-        panel.hasShadow = true
-        panel.hidesOnDeactivate = false
-        panel.isMovableByWindowBackground = true
-        panel.isReleasedWhenClosed = false
-        panel.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
-        let view = NSHostingView(rootView: Dashboard(model: model) { [weak self] in self?.panel.orderOut(nil) })
-        view.sizingOptions = []
-        panel.contentView = view
         let menu = NSMenu()
         let appMenu = NSMenu()
         appMenu.addItem(withTitle: "退出 GPU Watch", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
@@ -70,82 +104,116 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         menu.addItem(withTitle: "编辑", action: nil, keyEquivalent: "").submenu = edit
         NSApp.mainMenu = menu
-        model.onChange = { [weak self] in self?.sync() }
-        sync()
-        show()
+        let windows = NSMenu(title: "窗口")
+        windows.addItem(withTitle: "新建 SSH 窗口", action: #selector(newPanel), keyEquivalent: "n").target = self
+        menu.addItem(withTitle: "窗口", action: nil, keyEquivalent: "").submenu = windows
+        newPanel()
     }
 
-    func sync() {
-        let button = item.button
-        switch model.phase {
-        case .picker:
-            button?.title = ""
-            button?.toolTip = "GPU Watch · 选择主机"
-        case .connecting:
-            button?.title = " …"
-            button?.toolTip = "正在连接 SSH"
-        case .failed:
-            button?.title = " !"
-            button?.toolTip = model.problem
-        case .live:
-            button?.title = " " + Sample.percent(model.sample.average)
+    @objc func newPanel() {
+        let panel = Panel(number: nextNumber)
+        nextNumber += 1
+        let view = NSHostingView(rootView: Dashboard(model: panel.model,
+            newWindow: { [weak self] in self?.newPanel() },
+            closeWindow: { [weak self, weak panel] in
+                if let panel { self?.remove(panel) }
+            },
+            hide: { [weak self, weak panel] in
+                guard let panel, let self else { return }
+                if self.panels.count > 1 && panel.model.phase == .picker { self.remove(panel) }
+                else { panel.orderOut(nil) }
+            }))
+        view.sizingOptions = []
+        panel.contentView = view
+        panel.model.onChange = { [weak self, weak panel] in
+            panel?.sync()
+            self?.syncStatus()
+        }
+        panel.sync()
+        if let screen = NSApp.keyWindow?.screen ?? item.button?.window?.screen ?? NSScreen.main {
+            let bounds = screen.visibleFrame.insetBy(dx: 10, dy: 10)
+            let step = panel.frame.width + 12
+            let columns = max(1, Int((bounds.width + 12) / step))
+            let candidates = (0..<columns).map { i in
+                NSRect(x: bounds.maxX - panel.frame.width - CGFloat(i) * step,
+                       y: bounds.maxY - panel.frame.height, width: panel.frame.width, height: panel.frame.height)
+            }
+            let visible = panels.filter(\.isVisible)
+            var frame = candidates.first { rect in !visible.contains { rect.intersects($0.frame) } }
+                ?? candidates[visible.count % columns]
+            if visible.contains(where: { frame.intersects($0.frame) }) {
+                frame.origin.y = max(bounds.minY, frame.minY - CGFloat(visible.count / columns + 1) * 32)
+            }
+            panel.setFrame(frame, display: false)
+        }
+        panels.append(panel)
+        syncStatus()
+        panel.reveal()
+    }
+
+    func remove(_ panel: Panel) {
+        panel.model.onChange = nil
+        panel.model.disconnect()
+        panels.removeAll { $0 === panel }
+        panel.close()
+        syncStatus()
+    }
+
+    func syncStatus() {
+        let models = panels.map(\.model)
+        let live = models.filter { $0.phase == .live }
+        var text = ""
+        if !live.isEmpty {
+            let combined = Sample(cards: live.flatMap { $0.sample.cards })
+            text = live.count > 1 ? " \(live.count)台 · " : " "
+            text += Sample.percent(combined.average)
+        }
+        if models.contains(where: { $0.phase == .connecting }) { text += " …" }
+        if models.contains(where: { $0.phase == .failed }) { text += " !" }
+        item.button?.title = text
+        let lines = live.map { model in
             let details = model.sample.cards.map { "#\($0.id)  \(Sample.percent($0.load))  ·  \($0.memoryText)" }
-            button?.toolTip = ([model.target?.label ?? ""] + details).joined(separator: "\n")
+            return ([model.target?.label ?? "SSH"] + details).joined(separator: "\n")
         }
-        panel.level = model.pinned ? .floating : .normal
-        var frame = panel.frame
-        if frame.height != model.height {
-            frame.origin.y = frame.maxY - model.height
-            frame.size.height = model.height
-            position(frame)
-        }
+        item.button?.toolTip = lines.isEmpty ? "GPU Watch · 选择主机" : lines.joined(separator: "\n\n")
     }
 
-    func position(_ proposed: NSRect) {
-        var frame = proposed
-        if let bounds = (panel.screen ?? NSScreen.main)?.visibleFrame {
-            frame.origin.y = max(bounds.minY, min(frame.minY, bounds.maxY - frame.height))
-            frame.origin.x = max(bounds.minX, min(frame.minX, bounds.maxX - frame.width))
-        }
-        panel.setFrame(frame, display: true)
-        panel.invalidateShadow()
+    @objc func showAll() {
+        if panels.isEmpty { newPanel() }
+        else { for panel in panels { panel.reveal() } }
     }
 
-    @objc func show() {
-        if !panel.isVisible, let window = item.button?.window, let screen = window.screen {
-            let rect = screen.visibleFrame
-            let x = min(rect.maxX - 402, max(rect.minX + 12, window.frame.midX - 195))
-            panel.setFrameTopLeftPoint(NSPoint(x: x, y: rect.maxY - 9))
-        }
-        NSApp.activate(ignoringOtherApps: true)
-        panel.makeKeyAndOrderFront(nil)
-    }
-
-    @objc func disconnect() { model.disconnect() }
     @objc func toggle() {
         if NSApp.currentEvent?.type == .rightMouseUp {
             let menu = NSMenu()
-            menu.addItem(withTitle: "显示 GPU Watch", action: #selector(show), keyEquivalent: "").target = self
-            if model.phase == .live || model.phase == .connecting {
-                menu.addItem(withTitle: "断开 SSH", action: #selector(disconnect), keyEquivalent: "").target = self
+            menu.addItem(withTitle: "新建 SSH 窗口", action: #selector(newPanel), keyEquivalent: "n").target = self
+            menu.addItem(withTitle: "显示全部", action: #selector(showAll), keyEquivalent: "").target = self
+            for panel in panels {
+                menu.addItem(.separator())
+                let row = menu.addItem(withTitle: panel.title, action: #selector(Panel.reveal), keyEquivalent: "")
+                row.target = panel
+                row.state = panel.isVisible ? .on : .off
+                if panel.model.phase == .live || panel.model.phase == .connecting {
+                    menu.addItem(withTitle: "断开此 SSH", action: #selector(Panel.disconnect), keyEquivalent: "").target = panel
+                }
             }
             menu.addItem(.separator())
             menu.addItem(withTitle: "退出", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
             item.menu = menu
             item.button?.performClick(nil)
             item.menu = nil
-        } else if panel.isVisible && (panel.isKeyWindow || model.pinned) {
-            panel.orderOut(nil)
-        } else { show() }
+        } else if !panels.isEmpty && panels.allSatisfy(\.isVisible) && panels.contains(where: { $0.isKeyWindow }) {
+            panels.forEach { $0.orderOut(nil) }
+        } else { showAll() }
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        if panel != nil { show() }
+        if item != nil { showAll() }
         return true
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        model.disconnect()
+        for panel in panels { panel.model.disconnect() }
     }
 }
 

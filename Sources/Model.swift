@@ -62,7 +62,23 @@ enum SSHConfig {
     }
 }
 
+struct GPUOwner: Identifiable {
+    let name: String?
+    let pid: Int
+    var memory: Double?
+    var count = 1
+    var id: String { name.map { "user:" + $0 } ?? "pid:\(pid)" }
+    var label: String { name ?? "用户不可见 · PID \(pid)" }
+    var usage: String {
+        let amount = memory.map { String(format: "%.1f GiB", $0 / 1024) } ?? "—"
+        return "\(count) 进程 · " + amount
+    }
+}
+
 struct GPU: Identifiable {
+    var uuid = ""
+    var owners: [GPUOwner] = []
+    var ownerStatus = "进程信息不可用"
     let id: Int
     let name: String
     let load: Double?
@@ -72,8 +88,11 @@ struct GPU: Identifiable {
     let power: Double?
 
     init?(_ row: String) {
-        let f = row.components(separatedBy: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        var f = row.components(separatedBy: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
         guard f.count >= 7, let i = Int(f[0]), i >= 0 else { return nil }
+        if f.count >= 8, f[1].hasPrefix("GPU-") {
+            uuid = f.remove(at: 1)
+        }
         let suffix = Array(f.suffix(5))
         func metric(_ index: Int) -> Double? {
             guard let n = Double(suffix[index]), n.isFinite, n >= 0 else { return nil }
@@ -101,6 +120,53 @@ struct GPU: Identifiable {
 
 struct Sample {
     let cards: [GPU]
+    init(cards: [GPU]) { self.cards = cards }
+
+    init(lines: [String]) {
+        let metrics = lines.prefix { !$0.hasPrefix("__GW_") }
+        var cards = metrics.compactMap(GPU.init).sorted { $0.id < $1.id }
+        guard let start = lines.firstIndex(of: "__GW_APPS__"),
+              let end = lines.firstIndex(of: "__GW_USERS__"), start < end else {
+            self.cards = cards
+            return
+        }
+        var names = [Int: String]()
+        for row in lines.dropFirst(end + 1) {
+            let f = row.split(whereSeparator: \.isWhitespace)
+            if f.count == 2, let pid = Int(f[0]) { names[pid] = String(f[1]) }
+        }
+        var byID = [String: [String: GPUOwner]]()
+        var incomplete = false
+        for row in lines[(start + 1)..<end] {
+            let f = row.components(separatedBy: ",").map { $0.trimmingCharacters(in: .whitespaces) }
+            guard f.count == 3, let pid = Int(f[1]), pid > 0,
+                  cards.contains(where: { $0.uuid == f[0] }) else {
+                incomplete = true
+                continue
+            }
+            let memory = Double(f[2]).flatMap { $0.isFinite && $0 >= 0 ? $0 : nil }
+            var owner = GPUOwner(name: names[pid], pid: pid, memory: memory)
+            if let previous = byID[f[0]]?[owner.id] {
+                owner.count += previous.count
+                if let a = previous.memory, let b = memory { owner.memory = a + b }
+                else { owner.memory = nil }
+            }
+            byID[f[0], default: [:]][owner.id] = owner
+        }
+        for index in cards.indices {
+            let uuid = cards[index].uuid
+            guard !uuid.isEmpty else { continue }
+            cards[index].ownerStatus = incomplete ? "部分进程无法匹配" : "未检测到计算进程"
+            if let owners = byID[uuid] {
+                cards[index].owners = owners.values.sorted {
+                    let a = $0.memory ?? -1, b = $1.memory ?? -1
+                    return a == b ? $0.id < $1.id : a > b
+                }
+            }
+        }
+        self.cards = cards
+    }
+
     var average: Double? {
         let values = cards.compactMap(\.load)
         return values.isEmpty ? nil : values.reduce(0, +) / Double(values.count)

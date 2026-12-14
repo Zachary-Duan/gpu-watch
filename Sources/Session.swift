@@ -2,13 +2,24 @@ import Foundation
 
 // Only the fixed script goes to the remote shell. The destination is an argv element.
 final class Session {
-    static let query = """
+    static let query = #"""
+    export LC_ALL=C
     while IFS= read -r request; do
-      printf '%s\\n' '__GW_BEGIN__'
-      LC_ALL=C nvidia-smi --query-gpu=index,name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw --format=csv,noheader,nounits 2>&1
-      printf '\\n__GW_END__%s\\n' "$?"
+      printf '%s\n' '__GW_BEGIN__'
+      nvidia-smi --query-gpu=index,uuid,name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw --format=csv,noheader,nounits 2>&1
+      rc=$?
+      if [ "$rc" -eq 0 ] && apps=$(nvidia-smi --query-compute-apps=gpu_uuid,pid,used_gpu_memory --format=csv,noheader,nounits 2>/dev/null); then
+        printf '\n__GW_APPS__\n%s\n__GW_USERS__\n' "$apps"
+        if [ -n "$apps" ]; then
+          pids=$(printf '%s\n' "$apps" | awk -F, '{gsub(/ /,"",$2); if ($2 ~ /^[0-9]+$/ && !seen[$2]++) {printf "%s%s", sep, $2; sep=","}}')
+          if [ -n "$pids" ]; then
+            ps -p "$pids" -o pid= -o user:64= 2>/dev/null
+          fi
+        fi
+      fi
+      printf '\n__GW_END__%s\n' "$rc"
     done
-    """
+    """#
 
     static func arguments(_ target: Target) -> [String] {
         var argv = ["-T", "-S", "none", "-o", "ControlMaster=no", "-o", "ConnectTimeout=10",
@@ -20,6 +31,10 @@ final class Session {
         return argv + ["--", target.host, query]
     }
 
+    private let executable: URL
+    init(executable: URL = URL(fileURLWithPath: "/usr/bin/ssh")) {
+        self.executable = executable
+    }
     private let process = Process()
     private let input = Pipe()
     private let output = Pipe()
@@ -33,7 +48,7 @@ final class Session {
     var onError: ((MonitorError) -> Void)?
 
     func start(_ target: Target) {
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
+        process.executableURL = executable
         process.arguments = Self.arguments(target)
         var env = ProcessInfo.processInfo.environment
         if let binary = Bundle.main.executablePath {
@@ -93,14 +108,15 @@ final class Session {
                 pending = false
                 deadline?.invalidate()
                 rows = nil
-                let cards = lines.compactMap(GPU.init)
+                let sample = Sample(lines: lines)
+                let cards = sample.cards
                 guard line == "__GW_END__0", !cards.isEmpty, Set(cards.map(\.id)).count == cards.count else {
                     fail(lines.isEmpty ? "远端未返回 GPU 数据。" : lines.joined(separator: "\n"))
                     return
                 }
-                onSample?(Sample(cards: cards.sorted { $0.id < $1.id }))
+                onSample?(sample)
             } else if rows != nil {
-                guard (rows?.count ?? 0) < 512, line.utf8.count <= 8192 else { fail("远端返回的数据异常。"); return }
+                guard (rows?.count ?? 0) < 8192, line.utf8.count <= 8192 else { fail("远端返回的数据异常。"); return }
                 rows?.append(line)
             } else {
                 diagnostic = String((diagnostic + line + "\n").suffix(2048))

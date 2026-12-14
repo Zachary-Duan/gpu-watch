@@ -19,16 +19,23 @@ final class Monitor: ObservableObject {
     private var timer: Timer?
     var onChange: (() -> Void)?
     var target: Target? { manual ? Target(address, port: port) : Target(selected) }
+    static let cardHeight: CGFloat = 141
+    var cardAreaHeight: CGFloat {
+        min(449, Self.cardHeight * CGFloat(sample.cards.count))
+    }
     var height: CGFloat {
         switch phase {
         case .picker: return manual ? 330 : 176 + 37 * CGFloat(max(1, min(7, aliases.count)))
         case .connecting: return 262
         case .failed: return 338
-        case .live: return 237 + 113 * CGFloat(min(4, sample.cards.count))
+        case .live: return 237 + cardAreaHeight
         }
     }
 
-    init() {
+    private let makeSession: () -> Session
+
+    init(makeSession: @escaping () -> Session = { Session() }) {
+        self.makeSession = makeSession
         manual = aliases.isEmpty
     }
 
@@ -43,7 +50,7 @@ final class Monitor: ObservableObject {
         guard let target else { return }
         disconnect()
         phase = .connecting
-        let ssh = Session()
+        let ssh = makeSession()
         session = ssh
         ssh.onSample = { [weak self] result in
             guard let self else { return }

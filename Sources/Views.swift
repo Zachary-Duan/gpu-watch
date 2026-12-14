@@ -78,6 +78,48 @@ private struct Spark: View {
 
 private struct Card: View {
     let gpu: GPU
+    @State private var showOwners = false
+
+    var owners: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "person.2").foregroundStyle(muted)
+            if let first = gpu.owners.first {
+                Button { showOwners.toggle() } label: {
+                    HStack(spacing: 5) {
+                        Text(first.label).foregroundStyle(first.name == nil ? Color.orange : mint)
+                            .lineLimit(1).truncationMode(.middle)
+                        if gpu.owners.count > 1 {
+                            Text("+\(gpu.owners.count - 1)").foregroundStyle(mint)
+                        }
+                        Spacer(minLength: 3)
+                        Text(first.usage).foregroundStyle(muted).fixedSize()
+                        Image(systemName: "chevron.right").foregroundStyle(muted)
+                    }.contentShape(Rectangle())
+                }.buttonStyle(.plain).help("查看此卡的全部计算用户")
+                    .popover(isPresented: $showOwners) {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("GPU #\(gpu.id) · 计算用户").font(.headline)
+                            Divider()
+                            ScrollView {
+                                VStack(spacing: 0) {
+                                    ForEach(gpu.owners) { owner in
+                                        HStack {
+                                            Text(owner.label).lineLimit(1).truncationMode(.middle).help(owner.label)
+                                            Spacer()
+                                            Text(owner.usage).foregroundStyle(muted).fixedSize()
+                                        }.frame(height: 27)
+                                    }
+                                }
+                            }.frame(height: min(243, CGFloat(gpu.owners.count) * 27))
+                        }.frame(width: 290).padding(16).preferredColorScheme(.dark)
+                    }
+            } else {
+                Text(gpu.ownerStatus).foregroundStyle(muted)
+                Spacer()
+            }
+        }.font(.system(size: 12, weight: .medium)).frame(height: 17)
+    }
+
     private func bar(_ label: String, _ ratio: Double?, _ value: String, _ color: Color) -> some View {
         HStack(spacing: 9) {
             Text(label).foregroundStyle(muted).frame(width: 32, alignment: .leading)
@@ -105,15 +147,19 @@ private struct Card: View {
             }.font(.system(size: 11, weight: .medium)).monospacedDigit().fixedSize(horizontal: false, vertical: true)
             bar("GPU", gpu.load.map { $0 / 100 }, Sample.percent(gpu.load), mint)
             bar("显存", gpu.memoryRatio, gpu.memoryText, lilac)
-        }.padding(.horizontal, 14).frame(height: 104)
+            owners
+        }.padding(.horizontal, 14).frame(height: Monitor.cardHeight - 9)
             .background(surface, in: RoundedRectangle(cornerRadius: 13))
             .overlay(RoundedRectangle(cornerRadius: 13).stroke(Color.white.opacity(0.05)))
-            .frame(height: 113)
+            .frame(height: Monitor.cardHeight)
     }
 }
 
 struct Dashboard: View {
     @ObservedObject var model: Monitor
+    static let dragWidth: CGFloat = 190
+    var newWindow: () -> Void
+    var closeWindow: () -> Void
     var hide: () -> Void
 
     var body: some View {
@@ -134,17 +180,30 @@ struct Dashboard: View {
 
     var header: some View {
         HStack(spacing: 5) {
-            Image(systemName: "cpu").font(.system(size: 19, weight: .semibold)).foregroundStyle(mint)
-            Text("GPU Watch").font(.system(size: 16, weight: .bold, design: .rounded)).padding(.leading, 3)
-            Spacer()
+            HStack(spacing: 8) {
+                Image(systemName: "cpu").font(.system(size: 19, weight: .semibold)).foregroundStyle(mint)
+                Text("GPU Watch").font(.system(size: 16, weight: .bold, design: .rounded))
+                Image(systemName: "line.3.horizontal").font(.caption).foregroundStyle(muted)
+                Spacer(minLength: 0)
+            }.frame(width: Self.dragWidth - 19, height: 55).contentShape(Rectangle()).help("按住标题拖动窗口")
+            Spacer(minLength: 0)
+            Button(action: newWindow) {
+                HStack(spacing: 4) {
+                    Image(systemName: "plus")
+                    Text("新连接")
+                }.font(.system(size: 12, weight: .semibold)).foregroundStyle(mint)
+                    .frame(width: 72, height: 28).background(mint.opacity(0.10), in: RoundedRectangle(cornerRadius: 8))
+            }.buttonStyle(.plain).help("另开一个 SSH 监控窗口 (⌘N)")
             IconButton(icon: model.pinned ? "pin.fill" : "pin", hint: model.pinned ? "取消置顶" : "窗口置顶", active: model.pinned) { model.pinned.toggle() }
             Menu {
                 if model.phase == .live { Button("断开 SSH") { model.disconnect() } }
+                Button("断开并关闭此窗口", action: closeWindow)
+                Divider()
                 Button("退出 GPU Watch") { NSApp.terminate(nil) }.keyboardShortcut("q")
             } label: {
                 Image(systemName: "ellipsis").frame(width: 26, height: 28).contentShape(Rectangle()).foregroundStyle(muted)
             }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().help("更多")
-            IconButton(icon: "xmark", hint: "收起到菜单栏") { hide() }
+            IconButton(icon: "xmark", hint: model.phase == .picker ? "关闭选机窗口" : "收起到菜单栏") { hide() }
         }.padding(.leading, 19).padding(.trailing, 12).frame(height: 55)
             .overlay(alignment: .bottom) { Rectangle().fill(rule).frame(height: 1) }
     }
@@ -243,7 +302,7 @@ struct Dashboard: View {
             }.monospacedDigit().frame(height: 73).padding(.bottom, 8)
             ScrollView {
                 VStack(spacing: 0) { ForEach(model.sample.cards) { Card(gpu: $0) } }
-            }.frame(height: 113 * CGFloat(min(4, model.sample.cards.count)))
+            }.frame(height: model.cardAreaHeight)
             HStack(spacing: 9) {
                 Text("更新于 " + model.updated.formatted(.dateTime.hour(.twoDigits(amPM: .omitted)).minute().second()))
                     .font(.caption).monospacedDigit().foregroundStyle(muted)
